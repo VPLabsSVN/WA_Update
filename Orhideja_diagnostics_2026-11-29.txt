@@ -1,0 +1,457 @@
+#!/usr/bin/env bash
+# ORHIDEJA / WA-THIRD - READ-ONLY DIAGNOSTICS
+# Prepared 2026-11-28 for testing on 2026-11-29.
+#
+# Usage, after copying this TXT file to /home/pi:
+#   bash /home/pi/Orhideja_diagnostics_2026-11-29.txt ads
+#   bash /home/pi/Orhideja_diagnostics_2026-11-29.txt full
+#
+# 'ads'  checks ad player, playback state, media and physical display outputs.
+# 'full' includes ads + fiscalisation flags, POS TCP, inverter, NTP, R3,
+#        door 4<->7 mapping and application/service checks.
+#
+# SAFE: does NOT start purchases, operate locks/motors, initiate fiscalisation,
+#       clear faults, restart services, modify configurations or test real payment.
+# Creates only a local diagnostic report in /home/pi/orhideja_reports/.
+# tcpdump captures headers ONLY; no packets or credentials are stored.
+
+set -u
+umask 077
+MODE="${1:-ads}"
+if [[ "$MODE" != "ads" && "$MODE" != "full" ]]; then
+    echo "Usage: bash $0 ads|full" >&2
+    exit 2
+fi
+
+APP="/home/wa_stopshop_mb/WA/Main_program/Fis"
+RUNTIME="/run/user/$(id -u)"
+REPORT_DIR="/home/pi/orhideja_reports"
+mkdir -p "$REPORT_DIR" || exit 1
+REPORT="$REPORT_DIR/Orhideja_${MODE}_$(date +%Y%m%d_%H%M%S).txt"
+touch "$REPORT" && chmod 600 "$REPORT" || exit 1
+exec > >(tee "$REPORT") 2>&1
+
+section() { printf '\n\n========== %s ==========\n' "$*"; }
+notice() { printf 'NOTE: %s\n' "$*"; }
+short_journal() {
+    local scope="$1" unit="$2"; shift 2
+    if [[ "$scope" == "user" ]]; then
+        journalctl --user -u "$unit" --since '40 minutes ago' --no-pager \
+          --output=short-iso 2>&1 | tail -n 55 | redact
+    else
+        journalctl -u "$unit" --since '40 minutes ago' --no-pager \
+          --output=short-iso 2>&1 | tail -n 45 | redact
+    fi
+}
+redact() {
+    # Defense in depth for accidental credentials in program logs.
+    sed -E \
+      -e 's/((token|secret|password|authorization|api_key|shared_key)[[:space:]_"-]*[:=][[:space:]"=]*)[^ ,}";]+/\1[REDACTED]/Ig' \
+      -e 's/(Bearer[[:space:]]+)[A-Za-z0-9_.-]+/\1[REDACTED]/Ig'
+}
+show_unit() {
+    local scope="$1" unit="$2"
+    echo "--- $scope $unit ---"
+    if [[ "$scope" == "user" ]]; then
+        systemctl --user show "$unit" -p LoadState -p ActiveState -p SubState \
+           -p UnitFileState -p MainPID -p ActiveEnterTimestamp -p NextElapseUSecRealtime \
+           --no-pager 2>&1
+    else
+        systemctl show "$unit" -p LoadState -p ActiveState -p SubState \
+           -p UnitFileState -p MainPID -p ActiveEnterTimestamp --no-pager 2>&1
+    fi
+}
+tcp_test() {
+    python3 - "$1" "$2" <<'PY'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+try:
+    conn=socket.create_connection((host,port), timeout=3.5)
+    conn.close()
+    print(f"TCP {host}:{port}: CONNECT SUCCESS (not an application login)")
+except Exception as exc:
+    print(f"TCP {host}:{port}: CONNECT FAILED: {type(exc).__name__}: {exc}")
+PY
+}
+
+section "RUN DETAILS"
+echo "Mode: $MODE"
+echo "Host: $(hostname)"
+echo "Local time: $(date -Is)"
+echo "Logged-in user: $(id -un)"
+echo "Report: $REPORT"
+echo "Safety: READ-ONLY; no door or payment commands will be sent"
+
+section "ADS SERVICES / KEEPALIVES"
+for unit in bouquetmat.service wa-ads-panel-keepalive.service wa-ads-panel-keepalive.timer ads.service ads-player.service; do
+    show_unit user "$unit"
+done
+for unit in wa-ads-panel-keepalive.service wa-ads-panel-keepalive.timer; do
+    show_unit system "$unit"
+done
+printf '\nAds-related user units and timers:\n'
+systemctl --user list-units --all --plain --no-legend 2>/dev/null \
+   | grep -Ei 'ads|mpv|panel|kiosk' | head -n 35 || true
+systemctl --user list-timers --all --no-pager 2>/dev/null \
+   | grep -Ei 'ads|mpv|keepalive' | head -n 25 || true
+printf '\nAds-related system units and timers:\n'
+systemctl list-units --all --plain --no-legend 2>/dev/null \
+   | grep -Ei 'ads|mpv|keepalive' | head -n 25 || true
+
+section "ADS PLAYER PROCESSES"
+echo 'Ads.py/mpv/ffplay/vlc running processes:'
+ps -eo pid,ppid,stat,etime,args --cols 240 \
+  | grep -Ei '[A]ds\.py|[ /]mpv([[:space:]]|$)|[ /]ffplay([[:space:]]|$)|[ /]vlc([[:space:]]|$)' \
+  | head -n 35 | redact || true
+printf '\nThe absence of an mpv process means no mpv video is presently running.\n'
+
+section "ADS PLAYER DISPLAY ENVIRONMENT (SAFE VARIABLES ONLY)"
+python3 - <<'PY'
+import os
+names=('WAYLAND_DISPLAY','DISPLAY','XDG_RUNTIME_DIR','XDG_SESSION_TYPE',
+       'SDL_VIDEO_FULLSCREEN_DISPLAY','SDL_VIDEODRIVER','QT_QPA_PLATFORM')
+for dirname in os.listdir('/proc'):
+    if not dirname.isdigit(): continue
+    try:
+        data=open(f'/proc/{dirname}/cmdline','rb').read().replace(b'\0',b' ').decode(errors='replace')
+        lower=data.lower()
+        if not any(x in lower for x in ('ads.py','/mpv ', '/mpv\x00', 'mpv --')):
+            continue
+        raw=open(f'/proc/{dirname}/environ','rb').read().split(b'\0')
+        env={k.decode(errors='replace'):v.decode(errors='replace')
+             for pair in raw if b'=' in pair for k,v in [pair.split(b'=',1)]}
+        print('PID:',dirname, 'program:', os.path.basename(data.split(' ')[0]))
+        for key in names:
+            print(' ',key,'=',env.get(key,'NOT SET'))
+    except (OSError,PermissionError,ValueError):
+        continue
+PY
+
+section "PHYSICAL DISPLAY PORTS (KERNEL DRM)"
+found=0
+for d in /sys/class/drm/card*-HDMI-* /sys/class/drm/card*-DSI-* /sys/class/drm/card*-DP-* /sys/class/drm/card*-eDP-*; do
+    [[ -f "$d/status" ]] || continue
+    found=1
+    printf '%s: %s' "${d##*/}" "$(cat "$d/status")"
+    [[ -r "$d/enabled" ]] && printf ', enabled=%s' "$(cat "$d/enabled")"
+    printf '\n'
+    if [[ -r "$d/modes" ]]; then
+        head -n 2 "$d/modes" | sed 's/^/  mode: /'
+    fi
+done
+[[ "$found" -eq 1 ]] || echo 'No HDMI/DSI/DP status nodes found via /sys/class/drm'
+notice 'DSI-1/DSI-2 are DSI connectors; HDMI-A-1/HDMI-A-2 are HDMI connectors. Numbers are NOT interchangeable.'
+
+section "WAYLAND OUTPUTS (WLR-RANDR)"
+if command -v wlr-randr >/dev/null 2>&1; then
+    did=0
+    for s in "$RUNTIME"/wayland-*; do
+        [[ -S "$s" ]] || continue
+        echo "Trying compositor socket: ${s##*/}"
+        if timeout 6 env XDG_RUNTIME_DIR="$RUNTIME" WAYLAND_DISPLAY="${s##*/}" \
+            wlr-randr 2>&1; then
+            did=1
+            break
+        fi
+    done
+    if [[ "$did" -eq 0 ]]; then
+        notice 'Could not query running Wayland outputs from this SSH session.'
+    fi
+else
+    notice 'wlr-randr is not installed.'
+fi
+
+section "KANSI / LABWC / ADS OUTPUT SELECTION"
+for f in \
+  /home/pi/.config/kanshi/config \
+  /home/pi/.config/labwc/autostart \
+  /home/pi/bin/bouquetmat-display-layout.sh \
+  /home/pi/.config/labwc/orhideja-orientation.sh; do
+    echo "--- $f ---"
+    if [[ -f "$f" ]]; then
+        grep -nEi \
+          '(^[[:space:]]*output |DSI|HDMI|mpv|ads|kanshi|wlr-randr|transform|bouquetmat-display)' \
+          "$f" | head -n 60 || true
+    else
+        echo 'Not found'
+    fi
+done
+if [[ -f "$APP/Ads.py" ]]; then
+    echo '--- Ads.py screen/player configuration references ---'
+    grep -nEi \
+      'mpv|screen|monitor|display|HDMI|DSI|wayland|xrandr|geometry|fullscreen|socket|playlist|rotation|media|video' \
+      "$APP/Ads.py" | head -n 100 | redact || true
+else
+    notice "$APP/Ads.py not found"
+fi
+notice 'Actual playback-to-monitor mapping needs both the connected output name AND the player window/output selection.'
+
+section "MPV PLAYBACK STATUS (QUERY ONLY, NO CONTROL)"
+python3 - <<'PY'
+import glob, json, os, socket, time
+paths=['/tmp/mpv_ads.sock','/tmp/mpv-ads.sock']
+paths+=glob.glob('/tmp/*mpv*.sock')
+paths+=glob.glob('/run/user/%s/*mpv*.sock' % os.getuid())
+paths=list(dict.fromkeys(paths))
+existing=[p for p in paths if os.path.exists(p)]
+if not existing:
+    print('No mpv IPC socket found (not proof ads are off if IPC uses another path).')
+for path in existing:
+    print('MPV socket:',path)
+    try:
+        sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        sock.connect(path)
+        fp=sock.makefile('rb')
+        counter=0
+        def get(prop):
+            global counter
+            counter+=1
+            rid=counter
+            sock.sendall((json.dumps({'command':['get_property',prop], 'request_id':rid})+'\n').encode())
+            for _ in range(14):
+                row=fp.readline()
+                if not row: return 'CLOSED'
+                msg=json.loads(row)
+                if msg.get('request_id')==rid:
+                    if msg.get('error')!='success': return 'UNAVAILABLE: '+str(msg.get('error'))
+                    return msg.get('data')
+            return 'NO RESPONSE'
+        props=('path','filename','pause','idle-active','playlist-count','time-pos','duration','fullscreen','vo','video-out-params')
+        for prop in props:
+            value=get(prop)
+            if isinstance(value,(dict,list)):
+                value=json.dumps(value,ensure_ascii=False)[:240]
+            print(f'  {prop}: {str(value)[:260]}')
+        before=get('time-pos')
+        time.sleep(3)
+        after=get('time-pos')
+        print('  time-pos 3sec check:',before,'->',after)
+        if isinstance(before,(int,float)) and isinstance(after,(int,float)):
+            print('  Playhead advanced:',after!=before,'(looping content may wrap around)')
+        fp.close();sock.close()
+    except Exception as exc:
+        print('  IPC query failed:',type(exc).__name__,str(exc)[:180])
+PY
+
+section "ADS MEDIA / RECENT LOGS"
+for d in "$APP/Ads" "$APP/ads" /home/pi/Ads /home/pi/ads "$APP/Ads_files"; do
+    if [[ -d "$d" ]]; then
+        echo "--- $d ---"
+        find "$d" -maxdepth 2 -type f -printf '%TY-%Tm-%Td %TH:%TM  %s bytes  %p\n' \
+            2>/dev/null | head -n 35
+    fi
+done
+if [[ -f /var/log/wa-ads-panel-keepalive.log ]]; then
+    echo '--- Ads keepalive log (last 30, may need sudo) ---'
+    tail -n 30 /var/log/wa-ads-panel-keepalive.log 2>&1 | redact
+fi
+echo '--- journal: user/bouquetmat.service (ads/display-related entries only) ---'
+journalctl --user -u bouquetmat.service --since '40 minutes ago' --no-pager \
+  --output=short-iso 2>&1 \
+  | grep -Ei 'ads|mpv|video|screen|display|monitor|HDMI|DSI|kivy|Wayland' \
+  | tail -n 65 | redact || true
+echo '--- journal: user/wa-ads-panel-keepalive.service ---'
+short_journal user wa-ads-panel-keepalive.service
+if systemctl list-unit-files 'wa-ads-panel-keepalive.service' --no-legend 2>/dev/null | grep -q wa-ads; then
+    echo '--- journal: system/wa-ads-panel-keepalive.service ---'
+    short_journal system wa-ads-panel-keepalive.service
+fi
+
+if [[ "$MODE" == "ads" ]]; then
+    section "AD-ONLY INTERPRETATION"
+    echo '1. mpv/Ads.py process absent: ads player may not be running.'
+    echo '2. mpv time-pos changing + pause=false + idle-active=false: playback likely active.'
+    echo '3. DSI-2 connected is NOT HDMI-2. Physical HDMI ports are named HDMI-A-1/2.'
+    echo '4. To identify which screen actually shows video, compare mpv/window parameters to wlr-randr and physically inspect that screen.'
+    echo '5. No software report alone proves that light/video is visible on the glass.'
+    echo
+    echo "REPORT SAVED: $REPORT"
+    exit 0
+fi
+
+section "SYSTEM / NETWORK BASELINE"
+uname -a
+cat /etc/os-release | grep -E '^(PRETTY_NAME|VERSION_ID)=' || true
+printf '\nIPv4 addresses:\n'
+ip -4 -brief addr show
+printf '\nRouting:\n'
+ip -4 route show | head -n 20
+printf '\nEth0 link:\n'
+if command -v ethtool >/dev/null 2>&1; then
+    ethtool eth0 2>/dev/null | grep -E 'Speed:|Duplex:|Link detected:' || true
+else
+    cat /sys/class/net/eth0/operstate 2>/dev/null || true
+fi
+printf '\nDisk space:\n'
+df -h / /home/pi | head -n 4
+printf '\nMemory:\n'
+free -h | head -n 4
+printf '\nPi throttling (if supported):\n'
+command -v vcgencmd >/dev/null 2>&1 && vcgencmd get_throttled || true
+
+section "NTP / TIME SYNCHRONIZATION"
+systemctl is-active chrony 2>&1 || true
+if command -v chronyc >/dev/null 2>&1; then
+    chronyc tracking
+    chronyc sources -v
+fi
+ss -uln | grep -E '(^|[.\*:])123[[:space:]]' || true
+
+section "FISCALISATION / BUSINESS PREMISE FLAGS (READ-ONLY)"
+if [[ -f "$APP/bp_sent.txt" ]]; then
+    grep -E '^(bp_sent|allowed)=' "$APP/bp_sent.txt" || true
+else
+    echo 'Missing bp_sent.txt in application directory'
+fi
+printf '\nConfiguration (NO certificate/private key contents):\n'
+if [[ -f "$APP/Panel.py" ]]; then
+    grep -nE '^(PAYMENT_ENABLED|PAYMENT_TERMINAL_IP|PAYMENT_TERMINAL_PORT|PAYMENT_POS_ID)[[:space:]]*=' \
+      "$APP/Panel.py" || true
+fi
+notice 'Saved flags do not prove the fiscalisation endpoint has acknowledged a NEW real transaction.'
+notice 'This script never submits a fiscalisation test invoice or creates a payment.'
+
+section "POS NETWORK / TIM API"
+echo 'Expected according to current Panel.py: IP 192.168.1.150, port 7784, POS ID 25687620'
+ip route get 192.168.1.150 2>&1 || true
+ping -c 2 -W 2 192.168.1.150 2>&1 || true
+ip neigh show 192.168.1.150 || true
+tcp_test 192.168.1.150 7784
+notice 'Ping success but TCP refused means the device is reachable, not that TIM/ECR is ready.'
+echo 'Recent POS errors/connection results:'
+journalctl --user -u bouquetmat.service --since '70 minutes ago' --no-pager 2>&1 \
+ | grep -Ei 'PAYMENT HEALTH|TIM|ta_terminal_connect|rc=8|payment.*connect|terminal.*connect|payment.*fail|API connect' \
+ | tail -n 50 | redact || true
+
+section "INVERTER ESP32 / BRIDGE"
+echo 'Expected (unverified) inverter ESP32 .99 -> Raspberry Pi .100:5001'
+ip route get 192.168.1.99 2>&1 || true
+ping -c 2 -W 2 192.168.1.99 2>&1 || true
+ip neigh show 192.168.1.99 || true
+show_unit user inverter-udp-bridge.service
+ss -ulnp 2>&1 | grep -E ':5001[[:space:]]' || true
+printf '\nBridge environment: presence only (token NOT shown):\n'
+python3 - <<'PY'
+import os, subprocess
+p=subprocess.run(['systemctl','--user','show','inverter-udp-bridge.service','-p','MainPID','--value'],capture_output=True,text=True)
+try: pid=int(p.stdout.strip())
+except ValueError: pid=0
+print('Bridge PID:',pid)
+if pid>0:
+    try:
+        env={}
+        for item in open(f'/proc/{pid}/environ','rb').read().split(b'\0'):
+            if b'=' in item:
+                k,v=item.split(b'=',1);env[k.decode(errors='ignore')]=v
+        print('INVERTER_PANEL_ID:',env.get('INVERTER_PANEL_ID',b'NOT SET').decode(errors='replace'))
+        for key in ('INVERTER_SHARED_KEY','INVERTER_BACKEND_BASE_URL'):
+            value=env.get(key,b'')
+            print(key,':', 'PRESENT (HIDDEN)' if value else 'NOT PRESENT')
+    except Exception as exc:
+        print('Cannot read bridge environment:',type(exc).__name__)
+PY
+printf '\nLast bridge events:\n'
+short_journal user inverter-udp-bridge.service
+if command -v tcpdump >/dev/null 2>&1; then
+    if sudo -n true >/dev/null 2>&1; then
+        echo 'Passive 20-second UDP 5001 capture: headers only, up to 5 packets'
+        sudo -n timeout 20 tcpdump -ni eth0 -l -c 5 \
+          'udp dst port 5001' 2>&1 || true
+    else
+        notice 'sudo password required; passive tcpdump skipped (run manually if desired).'
+    fi
+else
+    notice 'tcpdump not installed; passive capture skipped.'
+fi
+
+section "MAIN ESP32 / R3 REACHABILITY (NO COMMANDS SENT)"
+for host in 192.168.1.200 192.168.1.201; do
+    echo "--- $host ---"
+    ping -c 1 -W 2 "$host" 2>&1 || true
+done
+echo 'Main module Modbus TCP port 502: TCP handshake only, no coil writes'
+tcp_test 192.168.1.200 502
+
+section "MAIN 4<->7 DOOR MAPPING (DRY-RUN; NO DOORS OPENED)"
+if [[ -f "$APP/orhideja_door_swap.py" ]]; then
+    ( cd "$APP" && "$APP/venv/bin/python" - <<'PY'
+from orhideja_door_swap import physical_id
+for i in range(1,8):
+    print(f'Logical item {i} -> physical ESP item {physical_id(i)}')
+assert physical_id(4)==7 and physical_id(7)==4
+assert all(physical_id(i)==i for i in (1,2,3,5,6))
+print('STATIC MAPPING PASS: 4<->7; 1/2/3/5/6 unchanged')
+PY
+    ) || true
+else
+    echo 'orhideja_door_swap.py MISSING!'
+fi
+printf '\nInstalled patch markers:\n'
+grep -n 'ORHIDEJA_PI_PHYSICAL_4_7_SWAP' \
+   "$APP/Panel.py" "$APP/Panel_backend_merged.py" 2>/dev/null || true
+printf '\nSyntax validation (in memory; no .pyc files written):\n'
+python3 - "$APP" <<'PY'
+from pathlib import Path
+import sys
+root=Path(sys.argv[1])
+for name in ('Panel.py','Panel_backend_merged.py','orhideja_door_swap.py','wa_r3_fault_watchdog_v2.py'):
+    p=root/name
+    try:
+        compile(p.read_text(encoding='utf-8'),str(p),'exec')
+        print(name,': PASS')
+    except Exception as exc:
+        print(name,': FAIL:',type(exc).__name__,str(exc)[:120])
+PY
+
+section "R3 WATCHDOG / CONTROLLER STATUS"
+show_unit user wa-r3-watchdog.timer
+show_unit user wa-r3-watchdog.service
+printf '\nEffective command (should include --once --auto-recover):\n'
+systemctl --user show wa-r3-watchdog.service -p ExecStart --no-pager 2>&1 \
+ | sed -E 's/([Tt]oken=)[^[:space:];]+/\1[REDACTED]/g' || true
+printf '\nRecent watchdog log:\n'
+short_journal user wa-r3-watchdog.service
+if [[ -f "$APP/wa_maintenance_cli.py" && -x "$APP/venv/bin/python" ]]; then
+    echo 'Read-only ESP remote_motor_status request (no reset/recovery):'
+    (cd "$APP" && timeout 23 ./venv/bin/python wa_maintenance_cli.py \
+        --action remote_motor_status --execute) 2>&1 | redact | head -n 115 || true
+fi
+
+section "FINAL HEALTH / ERROR SIGNALS"
+show_unit user bouquetmat.service
+printf '\nRecent general kiosk errors (last 75 minutes):\n'
+journalctl --user -u bouquetmat.service --since '75 minutes ago' --no-pager 2>&1 \
+ | grep -Ei 'ERROR|Traceback|Exception|FATAL|R3|ADS|payment|TIM|fiscal' \
+ | tail -n 110 | redact || true
+
+section "SUPERVISED TOMORROW CHECKLIST (MANUAL ONLY)"
+cat <<'CHECKLIST'
+[ ] 1. Inspect secondary display: is it actually powered and showing video?
+[ ] 2. Compare connector name in report (HDMI-A-1/2, DSI-1/2) with installed wiring.
+[ ] 3. Confirm mpv/Ads.py running, media loaded, time-pos changing, no black screen.
+[ ] 4. Physically check inverter ESP power/cable/IP and verify incoming UDP 5001.
+[ ] 5. On POS, verify actual IP, terminal ID 25687620, ECR/TIM mode, TCP port 7784.
+[ ] 6. Confirm bp_sent=1, allowed=1, PAYMENT_ENABLED=True (saved configuration).
+[ ] 7. Verify chronyc 'Leap status: Normal' and source reachable.
+[ ] 8. Confirm R3 watchdog active; software recovery guards remain enabled.
+[ ] 9. Verify motors R7/R10 healthy, no global faults and no pending door cycles.
+[ ] 10. Physically supervise ADMIN OPEN logical item 4 -> intended physical 7 lock.
+[ ] 11. Physically supervise ADMIN OPEN logical item 7 -> intended physical 4 lock.
+[ ] 12. Ensure ADMIN OPEN does NOT change inventory, payment or LED sold status.
+[ ] 13. Check other local door(s) only under safe operator supervision.
+[ ] 14. Only once POS/TIM is healthy, do authorized complete payment + FURS test.
+[ ] 15. For 4/7 purchase, verify correct door, logical receipt/item, backend stock,
+       ESP LED/availability (UDP sold status has no ACK; may require resync).
+[ ] 16. Check customer reopen works only for the purchased logical item.
+[ ] 17. Verify R3 opening/reopen from customer and admin, after safety clearance.
+[ ] 18. Record exact error text/time for anything that fails.
+
+IMPORTANT: Keep items 4 and 7 unavailable to customers until physically verified.
+IMPORTANT: Do NOT clear safety faults or test unlocked doors unattended.
+IMPORTANT: Do NOT perform an actual payment as a connectivity diagnostic.
+CHECKLIST
+
+echo
+printf 'REPORT SAVED: %s\n' "$REPORT"
+echo 'You can upload the report to ChatGPT for interpretation; review internal IPs/logs before sharing externally.'
