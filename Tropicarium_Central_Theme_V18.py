@@ -310,6 +310,11 @@ def check():
     panel_new,first=transform(panel,True)
     back_new,second=transform(back,False)
     ensure(first or second,"No migratable purple/pink color values detected")
+    # If only the backend contains purple KV declarations, the Kivy app
+    # still needs the palette method. Guarantee a bound app helper.
+    if not first and second:
+        panel_new=add_app_method(import_at_safe_location(panel))
+        compile(panel_new,"<Tropicarium palette app integration>","exec")
     print("=== TROPICARIUM V18 CENTRAL THEME PREVIEW ===")
     print("Purple/pink appearances to move into theme:")
     for name,changes in (("Panel.py",first),("Panel_backend_merged.py",second)):
