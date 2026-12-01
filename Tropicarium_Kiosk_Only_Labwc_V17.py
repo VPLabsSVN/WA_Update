@@ -165,9 +165,12 @@ def status():
     print("V17 marker:",MARK.exists())
     if MARK.exists():
         safe_regular(MARK)
-        state=json.loads(MARK.read_text(encoding="utf-8"))
-        print("Installed patch matches current file:",
-              digest(data)==state.get("after_sha256"))
+        try:
+            state=json.loads(MARK.read_text(encoding="utf-8"))
+            print("Installed patch matches current file:",
+                  digest(data)==state.get("after_sha256"))
+        except PermissionError:
+            print("Root-owned V17 state exists; use sudo --status for checksum details.")
         print("Original patch preserved in private root backup.")
     print("No files altered by --check or --status.")
 
