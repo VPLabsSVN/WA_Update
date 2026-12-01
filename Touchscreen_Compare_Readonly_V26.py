@@ -180,6 +180,46 @@ def extract_panel_settings():
     if not any(p.is_file() for p in roots):
         print("  No standard Panel.py found")
 
+def kivy_input_configuration():
+    import configparser
+    locations=(HOME/".kivy/config.ini",
+               Path("/home/pi/.kivy/config.ini"),
+               Path("/home/wa_stopshop_mb/.kivy/config.ini"))
+    for path in locations:
+        if not path.is_file():
+            continue
+        print("  Kivy config:",path)
+        config=configparser.ConfigParser(interpolation=None)
+        try:
+            config.read(str(path),encoding="utf-8")
+        except (OSError,configparser.Error):
+            print("  Cannot parse Kivy input configuration")
+            continue
+        if config.has_section("input"):
+            for name in ("mouse","mtdev","hidinput","probesysfs","wm_touch"):
+                if config.has_option("input",name):
+                    print("  "+name+" = "+config.get("input",name)[:160])
+        else:
+            print("  No [input] section")
+    if shutil.which("journalctl"):
+        for unit in ("tropicarium-kiosk.service","bouquetmat.service"):
+            try:
+                p=subprocess.run(["journalctl","--user","-u",unit,
+                                  "-b","--no-pager","-n","220"],
+                                 capture_output=True,text=True,
+                                 timeout=7,check=False)
+            except (OSError,subprocess.TimeoutExpired):
+                continue
+            match=[]
+            for line in p.stdout.splitlines():
+                if re.search(r"\[(?:INFO|WARNING|DEBUG)\s*\].*\[(?:MTD|Mouse|HIDInput|Input|ProbeSysfs)\s*\]",
+                             line,re.I):
+                    match.append(line[-220:])
+            if match:
+                print("  "+unit+" recent Kivy input-provider messages:")
+                for line in match[-18:]:
+                    print("  "+line)
+
 def kiosk_units():
     if not shutil.which("systemctl"):return
     for unit in ("tropicarium-kiosk.service","tropicarium-ads.service",
@@ -239,6 +279,8 @@ def main():
     touch_configs()
     section("KIVY INPUT AND ROTATION SETTINGS")
     extract_panel_settings()
+    section("KIVY INPUT PROVIDERS / POTENTIAL DOUBLE CLICKS")
+    kivy_input_configuration()
     section("X11 TOUCH SETTINGS (if a real X11 session exists)")
     if shutil.which("xinput"):
         output=cmd(["xinput","list","--short"],limit=2400,environment=ENV)
