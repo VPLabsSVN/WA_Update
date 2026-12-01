@@ -23,8 +23,8 @@ COLORS = {
     "accent_generic": (0.500, 0.780, 0.235),
     # V19 — navigation label and clearly readable input fields
     "home_text": (0.105, 0.250, 0.105),
-    "input_fill": (0.018, 0.112, 0.042),
-    "input_border": (0.485, 0.730, 0.320),
+    "input_fill": (0.025, 0.145, 0.060),
+    "input_border": (0.160, 0.390, 0.205),
     "input_text": (0.975, 1.000, 0.955),
     "input_hint": (0.820, 0.920, 0.785),
 
