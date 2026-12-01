@@ -227,7 +227,7 @@ def prepare():
         # never appears verbatim in rc.xml. Match the literal local tag.
         endtag=root.tag.rsplit("}",1)[-1]
         closing=list(re.finditer(
-            r"</\\s*(?:[A-Za-z_][\\w.-]*:)?"+re.escape(endtag)+r"\\s*>",
+            r"</\s*(?:[A-Za-z_][\w.-]*:)?"+re.escape(endtag)+r"\s*>",
             source))
         need(len(closing)==1,
              "Could not uniquely locate closing labwc root tag "+endtag)
