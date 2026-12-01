@@ -222,9 +222,15 @@ def prepare():
         pos=closing[0].start()
         proposed=source[:pos]+block+source[pos:]
     else:
-        endtag=root.tag
-        closing=list(re.finditer(r"</"+re.escape(endtag)+r"\s*>",source))
-        need(len(closing)==1,"Could not uniquely locate closing labwc root")
+        # ElementTree expands the default Openbox namespace into
+        # {http://openbox.org/3.4/rc}openbox_config. That expanded name
+        # never appears verbatim in rc.xml. Match the literal local tag.
+        endtag=root.tag.rsplit("}",1)[-1]
+        closing=list(re.finditer(
+            r"</\\s*(?:[A-Za-z_][\\w.-]*:)?"+re.escape(endtag)+r"\\s*>",
+            source))
+        need(len(closing)==1,
+             "Could not uniquely locate closing labwc root tag "+endtag)
         pos=closing[0].start()
         block=(
             "\n  <libinput>\n"
