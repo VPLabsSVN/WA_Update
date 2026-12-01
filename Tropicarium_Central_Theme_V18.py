@@ -217,7 +217,7 @@ def scan_kv_literals(source):
             # Do NOT swallow a second RGBA expression after an 'else'.
             # In particular, brackets, commas and quoted strings here
             # indicate a compound color expression, not an opacity.
-            if not alpha or not re.fullmatch(r"[A-Za-z0-9_.\\s<>!=+*/()-]+",alpha):
+            if not alpha or not re.fullmatch(r"[A-Za-z0-9_.\s<>!=+*/()-]+",alpha):
                 continue
             try:
                 ast.parse(alpha,mode="eval")
