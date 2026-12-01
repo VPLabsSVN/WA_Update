@@ -203,51 +203,49 @@ def scan_non_kv_python(source):
     return "".join(lines),changed
 
 def scan_kv_literals(source):
-    # Kivy KV is stored as a multi-line Python string; AST won't visit its colors.
-    # This restricts modifications to *literal* KV color declarations.
+    # Kivy KV lives inside a multiline Python string and is not visited by AST.
     lines=source.splitlines(keepends=True)
     changes=[]
     for idx,line in enumerate(lines):
         match=KV_SIMPLE.match(line)
         if match:
             rgb=tuple(float(match.group(k)) for k in ("r","g","b"))
-            if not purple(rgb):continue
-            alpha=match.group("a").strip()
-            # Only wrap a scalar alpha (possibly conditional on root).
-            # Do NOT swallow a second RGBA expression after an 'else'.
-            # In particular, brackets, commas and quoted strings here
-            # indicate a compound color expression, not an opacity.
-            if not alpha or not re.fullmatch(r"[A-Za-z0-9_.\s<>!=+*/()-]+",alpha):
-                continue
-            try:
-                ast.parse(alpha,mode="eval")
-            except SyntaxError:continue
-            key=role(line)
-            replacement=(match.group("indent")+match.group("name")+": "
-                         +'app.tc_rgba("'+key+'", '+alpha+')'+match.group("newline"))
-            lines[idx]=replacement
-            changes.append((idx+1,key,"KV color declaration"))
-        else:
-            # KV entries may contain multiple nested tuple/list RGBA literals.
-            # Only convert when the line is KV-style 'color: <expression>'.
-            colon=re.match(r"^\s*(?:rgba|color|base_normal|base_hover|base_down|"
-                           r"disabled_rgba|border_rgba|number_color_rgba|bg_rgba)"
-                           r"\s*:\s*(.+)",line)
-            if not colon:continue
-            matches=[]
-            for m in QUAD.finditer(line):
-                rgb=tuple(float(m.group(k)) for k in ("r","g","b"))
-                if purple(rgb):
-                    alpha=float(m.group("a"))
-                    key=role(line)
-                    matches.append((m.start(),m.end(),
-                                    'app.tc_rgba("'+key+'", '+repr(alpha)+')',key))
-            if matches:
-                output=line
-                for a,b,sub,key in sorted(matches,reverse=True):
-                    output=output[:a]+sub+output[b:]
-                lines[idx]=output
-                changes.extend((idx+1,m[3],"KV RGBA literal") for m in matches)
+            if purple(rgb):
+                alpha=match.group("a").strip()
+                # Scalar alpha only: never mistake a conditional RGBA
+                # expression such as "... else [r,g,b,a]" for opacity.
+                if alpha and re.fullmatch(r"[A-Za-z0-9_.\s<>!=+*/()-]+",alpha):
+                    try:
+                        ast.parse(alpha,mode="eval")
+                    except SyntaxError:
+                        pass
+                    else:
+                        key=role(line)
+                        replacement=(match.group("indent")+match.group("name")+": "
+                                     +'app.tc_rgba("'+key+'", '+alpha+')'+match.group("newline"))
+                        lines[idx]=replacement
+                        changes.append((idx+1,key,"KV color declaration"))
+                        continue
+
+        # Inspect multiple RGBA literals in ternaries independently.
+        colon=re.match(r"^\s*(?:rgba|color|base_normal|base_hover|base_down|"
+                       r"disabled_rgba|border_rgba|number_color_rgba|bg_rgba)"
+                       r"\s*:\s*(.+)",line)
+        if not colon:continue
+        matches=[]
+        for m in QUAD.finditer(line):
+            rgb=tuple(float(m.group(k)) for k in ("r","g","b"))
+            if purple(rgb):
+                alpha=float(m.group("a"))
+                key=role(line)
+                matches.append((m.start(),m.end(),
+                                'app.tc_rgba("'+key+'", '+repr(alpha)+')',key))
+        if matches:
+            output=line
+            for start,end,sub,key in sorted(matches,reverse=True):
+                output=output[:start]+sub+output[end:]
+            lines[idx]=output
+            changes.extend((idx+1,m[3],"KV RGBA literal") for m in matches)
     return "".join(lines),changes
 
 def transform(source,is_panel):
