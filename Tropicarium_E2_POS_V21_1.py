@@ -178,7 +178,7 @@ def modify(source):
         existing_id is None or
         (type(existing_id) is int and 0 <= existing_id <= 999999999999999) or
         (type(existing_id) is str and len(existing_id) <= 128 and
-         "\\n" not in existing_id and "\\r" not in existing_id),
+         "\n" not in existing_id and "\r" not in existing_id),
         "Existing POS ID has an unsupported type; refusing to alter it"
     )
 
