@@ -332,19 +332,24 @@ def modify_kivy_text(source,tree,offsets,edits):
         edits.append((start,end,newsegment.encode("utf-8"),
                       "KV visible labels: "+str(counts)))
 
-def modify_backend_reports(source,tree,offsets,edits):
-    # Explicitly selected human-facing report mail subjects/bodies only.
-    for node in ast.walk(tree):
-        if not (isinstance(node,ast.Constant) and isinstance(node.value,str)):
-            continue
-        old=node.value
-        if not old.startswith(("Bouquetmat ALL invoices",
-                               "Bouquetmat monthly invoice",
-                               "Attached is the Bouquetmat")):
-            continue
-        result=old.replace("Bouquetmat","Tropicarium")
-        edit_node(source,offsets,node,old,result,edits,
-                  "backend report text")
+def modify_backend_reports(source):
+    # Keep f-string expressions untouched. Only replace literal old branding
+    # inside pre-existing report email subject/body prefixes. Do NOT rename
+    # report function names, billing fields, API keys or invoice files.
+    edits=0
+    pairs=(
+        ('subject="Bouquetmat ','subject="Tropicarium '),
+        ('subject=f"Bouquetmat ','subject=f"Tropicarium '),
+        ('"Attached is the Bouquetmat ','"Attached is the Tropicarium '),
+        ('f"Attached is the Bouquetmat ','f"Attached is the Tropicarium '),
+    )
+    out=source
+    for before,after in pairs:
+        count=out.count(before)
+        if count:
+            out=out.replace(before,after)
+            edits+=count
+    return out,edits
 
 def apply_edits(source,edits,path):
     blob=source.encode("utf-8")
@@ -369,8 +374,12 @@ def transform(source,path):
         modify_kivy_text(source,tree,offsets,edits)
     elif path==BACKEND:
         modify_ui_dict(source,tree,offsets,edits,"_BACKEND_HR_EXTRA",("hr",))
-        modify_backend_reports(source,tree,offsets,edits)
     result=apply_edits(source,edits,path)
+    if path==BACKEND:
+        result,report_edits=modify_backend_reports(result)
+        if report_edits:
+            edits.append((0,0,b"","backend report text: "+str(report_edits)))
+        compile(result,str(path),"exec")
     after_tree=ast.parse(result)
     if path==PANEL:
         for key in ("PANEL_TYPE","PANEL_TYPE_CONFIGS",
