@@ -283,6 +283,26 @@ def modify_ui_dict(source,tree,offsets,edits,dictname,langs):
 
 def replace_terms(text,lang):
     result=text
+    if lang=="en":
+        # "a bouquet" must become "an item", not "a item".
+        for old,new in (
+            ("Buy a Bouquet","Buy Item"),
+            ("buy a bouquet","buy an item"),
+            ("a bouquet","an item"),
+            ("A bouquet","An item"),
+        ):
+            result=result.replace(old,new)
+    elif lang=="de":
+        # German case endings around the vending-machine's former name.
+        for old,new in (
+            ("Der Bouquetmat","Der Tropicarium-Automat"),
+            ("der Bouquetmat","der Tropicarium-Automat"),
+            ("den Bouquetmat","den Tropicarium-Automaten"),
+            ("dem Bouquetmat","dem Tropicarium-Automaten"),
+            ("am Bouquetmat","am Tropicarium-Automaten"),
+            ("des Bouquetmat","des Tropicarium-Automaten"),
+        ):
+            result=result.replace(old,new)
     for pattern,value in PATTERNS[lang]:
         result=re.sub(pattern,lambda _:value,result)
     return result
