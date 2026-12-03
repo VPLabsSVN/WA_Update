@@ -271,6 +271,9 @@ def run_raw():
 
 def run_kivy():
     preflight()
+    # Kivy otherwise interprets the program's --kivy flag as its own CLI option.
+    # This must be set BEFORE importing kivy, and only affects this test process.
+    os.environ["KIVY_NO_ARGS"]="1"
     os.environ.setdefault("DISPLAY",":0")
     os.environ.setdefault("XAUTHORITY",str(Path.home()/".Xauthority"))
     os.environ.setdefault("SDL_VIDEODRIVER","x11")
