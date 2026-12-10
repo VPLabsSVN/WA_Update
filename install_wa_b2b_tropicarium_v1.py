@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Tropicarium B2B runtime and reversible installer.
+--check validates candidate source without importing the kiosk.
+--apply explicitly installs the customer checkout hook; restart separately.
+--remove restores the exact pre-install source (invoice DB is never removed).
+Run only on the commissioned Tropicarium SI machine.
+"""
+import argparse
+import ast
+import copy
+import hashlib
+import json
+import os
+import re
+import stat
+import threading
+import time
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from types import FunctionType, SimpleNamespace
+
+import wa_invoice_core as core
+import wa_invoice_lifecycle as life
+import wa_invoice_delivery as delivery
+import wa_b2b_checkout_bridge as bridge
+import wa_b2b_runtime as candidate
+
+BEGIN='# BEGIN WA_TROPICARIUM_B2B_LIVE_V1'
+END='# END WA_TROPICARIUM_B2B_LIVE_V1'
+BACKUP='Panel_backend_merged.py.bak_wa_b2b_live_v1'
+EXPECTED=('45966923','WAF260005','0005')
+NETWORK_ERRORS={'ConnectionError','ConnectTimeout','ReadTimeout','Timeout'}
+INTERVAL=30
+
+def seller_from_cfg(cfg):
+    seller=dict(tax_number=str(cfg.tax_number),business_premise_id=str(cfg.business_premise_id),
+        electronic_device_id=str(cfg.electronic_device_id),name=str(cfg.operator_name),
+        address=str(cfg.address_line),premise_name=str(cfg.premise_name),
+        premise_address=str(cfg.premise_address),vat_registered=cfg.vat_registered)
+    if tuple(seller[x] for x in ('tax_number','business_premise_id','electronic_device_id'))!=EXPECTED or seller['vat_registered'] is not False:
+        raise RuntimeError('Wrong seller, premises, device or VAT mode')
+    for key in ('name','address','premise_name','premise_address'):core.clean(seller[key])
+    return seller
+
+def init_tables(store):
+    with store.tx() as c:
+        c.execute('CREATE TABLE IF NOT EXISTS wa_b2b_flags(key TEXT PRIMARY KEY, outage INTEGER NOT NULL DEFAULT 0)')
+        c.execute('CREATE TABLE IF NOT EXISTS wa_b2b_documents(key TEXT PRIMARY KEY, model TEXT NOT NULL, pdf BLOB NOT NULL)')
+
+class LiveLifecycle(life.Lifecycle):
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.runtime=None
+    def enabled(self,app):
+        return self.runtime is not None and self.runtime.target(app)
+    def business_ready(self,app):
+        # Original private checkout remains available if B2B cannot be offered.
+        if self.runtime.hold:return False
+        try:
+            cfg=app._receipt_printer_config()
+            return bool(cfg.enabled and str(cfg.connection)=='usb_file' and os.access(str(cfg.device),os.W_OK))
+        except Exception:return False
+
+class Live:
+    def __init__(self,lifecycle,fiscal,printer,base,clock,config):
+        self.l=lifecycle;self.fiscal=fiscal;self.printer=printer;self.base=base;self.clock=clock
+        self.config=config
+        self.lock=threading.RLock()
+        self.pending_initial=set()
+        self.stop=threading.Event()
+        self.thread=None
+        self.app=None
+        self.hold=False
+        self.old_sender=fiscal.send_one_invoice
+        self.old_resend=fiscal.resend_failed_invoices
+        self.old_append=fiscal.append_invoice_log
+        self.old_process=base.process_transaction
+        init_tables(self.l.store)
+        self.l.runtime=self
+        # Uncertain payment attempts are never retried automatically.
+        if any(x['payment'] in ('started','unknown') for x in self.l.recoverable()):
+            self.hold=True
+            print('[WA B2B] Unresolved payment records; business checkout held for review')
+
+    def target(self,app):
+        return (str(getattr(self.base,'PANEL_TYPE','')).upper()=='F'
+            and getattr(app,'machine_country_code',None)=='SI'
+            and getattr(app,'_backend_country_confirmed',False)
+            and getattr(app,'_backend_confirmed_country',None)=='SI')
+
+    def managed(self,n,stamp):
+        try:return self.l.row(n,stamp)
+        except KeyError:return None
+
+    def before(self,app,n,stamp):
+        if self.managed(n,stamp):
+            if self.hold:raise RuntimeError('Invoice reconciliation required')
+            self.l.before_pos(n,stamp)
+
+    def blocked(self,app,n,stamp):
+        if self.managed(n,stamp):self.l.blocked(n,stamp)
+
+    def result(self,app,n,stamp,total,result):
+        try:
+            with self.lock:
+                row=self.managed(n,stamp)
+                if row:
+                    outcome=self.l.result(n,stamp,total,result)
+                    if outcome=='paid':self.pending_initial.add(row['data']['key'])
+                    elif outcome=='unknown':self.hold=True
+        except Exception:
+            self.hold=True
+            print('[WA B2B] Payment record reconciliation required')
+        # Never prevent the original fulfilment callback after a committed payment.
+
+    def exception(self,app,n,stamp):
+        try:
+            with self.lock:
+                row=self.managed(n,stamp)
+                if row and row['payment']=='prepared':self.l.blocked(n,stamp)
+                elif row and row['payment']=='started':
+                    self.l.payment_exception(n,stamp);self.hold=True
+        except Exception:
+            self.hold=True
+            print('[WA B2B] Payment outcome reconciliation required')
+
+    def record_zoi(self,key,zoi):
+        zoi=str(zoi).lower()
+        if not re.fullmatch(r'[0-9a-f]{32}',zoi):raise ValueError('Invalid ZOI')
+        with self.l.store.tx() as c:
+            row=c.execute('SELECT payment,zoi FROM invoices WHERE key=?',(key,)).fetchone()
+            if not row or row['payment']!='paid' or (row['zoi'] and row['zoi']!=zoi):
+                raise ValueError('Original ZOI mismatch')
+            c.execute('UPDATE invoices SET zoi=? WHERE key=?',(zoi,key))
+        return zoi
+
+    def set_outage(self,key):
+        with self.l.store.tx() as c:
+            c.execute('INSERT INTO wa_b2b_flags(key,outage) VALUES(?,1) ON CONFLICT(key) DO UPDATE SET outage=1',(key,))
+
+    def sender(self,session,invoice_number,issue_datetime_iso,amount,tax_entries):
+        with self.lock:
+            try:row=self.managed(invoice_number,issue_datetime_iso)
+            except Exception:
+                return False,{'reason':'local invoice identity reconciliation required'}
+            if row is None:
+                return self.old_sender(session,invoice_number,issue_datetime_iso,amount,tax_entries)
+            try:
+                d=row['data'];key=d['key']
+                if row['payment']!='paid' or core.money(amount)!=d['total_cents']:
+                    raise ValueError('Unpaid or mismatched managed invoice')
+                if row['eor']:
+                    return True,dict(zoi=row['zoi'],eor=row['eor'],reused=True)
+                payload=core.buyer_payload(self.fiscal.build_invoice_payload(invoice_number,issue_datetime_iso,amount,tax_entries),row)
+                zoi=self.record_zoi(key,payload['InvoiceRequest']['Invoice']['ProtectedID'])
+                send=candidate.sender_with_payload(self.old_sender,payload,expected=(str(invoice_number),issue_datetime_iso,d['total_cents']))
+                ok,info=send(session,invoice_number,issue_datetime_iso,amount,tax_entries)
+                if ok:
+                    if str(info.get('zoi','')).lower()!=zoi:raise ValueError('Confirmed ZOI mismatch')
+                    self.l.store.confirm(key,zoi,info['eor'])
+                    return True,dict(zoi=zoi,eor=info['eor'])
+                # Only a positively identified network exception permits offline
+                # issuance. Signing errors, rejected requests and invalid replies
+                # remain pending and require review; never fabricate an EOR.
+                exc=str(info.get('exception','')).split(':',1)[0].strip()
+                if exc in NETWORK_ERRORS:self.set_outage(key)
+                return False,dict(reason='managed fiscal confirmation pending',zoi=zoi)
+            except Exception:
+                print('[WA B2B] Managed fiscal attempt requires review')
+                return False,{'reason':'managed fiscal confirmation pending'}
+
+    def append_log(self,invoice_number,issue_datetime_iso,amount,tax_entries):
+        with self.lock:
+            row=self.managed(invoice_number,issue_datetime_iso)
+            if row:
+                # The original JSONL log remains authoritative for the old
+                # monthly reports. A confirmed retry must not append twice.
+                log=Path(self.fiscal.INVOICE_LOG_TXT)
+                if log.is_file():
+                    with log.open(encoding='utf-8') as f:
+                        for line in f:
+                            try:entry=json.loads(line)
+                            except (ValueError,TypeError):continue
+                            if not isinstance(entry,dict):continue
+                            if str(entry.get('invoice_number'))==str(invoice_number) and str(entry.get('issue_datetime_iso'))==issue_datetime_iso:
+                                if core.money(entry.get('amount'))!=core.money(amount):
+                                    raise ValueError('Existing invoice log total mismatch')
+                                return
+            return self.old_append(invoice_number,issue_datetime_iso,amount,tax_entries)
+
+    def resend(self,session):
+        with self.lock:return self.old_resend(session)
+
+    def process(self,invoice_number,issue_datetime_iso,amount=None,*,tax_entries=None,items=None,allowed_override=None):
+        with self.lock:
+            row=self.managed(invoice_number,issue_datetime_iso)
+            try:
+                return self.old_process(invoice_number=invoice_number,issue_datetime_iso=issue_datetime_iso,
+                    amount=amount,tax_entries=tax_entries,items=items,allowed_override=allowed_override)
+            finally:
+                if row:self.pending_initial.discard(row['data']['key'])
+
+    def model(self,key):
+        with self.lock:
+            with self.l.store.tx() as c:
+                stored=c.execute('SELECT model,pdf FROM wa_b2b_documents WHERE key=?',(key,)).fetchone()
+                if stored:return json.loads(stored['model']),bytes(stored['pdf'])
+            row=self.l.store.get(key)
+            d=row['data']
+            if row['payment']!='paid' or not row['zoi']:return None
+            offline=not row['eor']
+            if offline:
+                if d['mode']!='invoice':return None
+                with self.l.store.tx() as c:
+                    flag=c.execute('SELECT outage FROM wa_b2b_flags WHERE key=?',(key,)).fetchone()
+                if not flag or not flag['outage']:return None
+                s=d['seller'];buyer=copy.deepcopy(d.get('buyer'))
+                if buyer:buyer.pop('email',None)
+                doc=dict(title='RAČUN',number='-'.join((s['business_premise_id'],s['electronic_device_id'],d['invoice_number'])),
+                    invoice_number=d['invoice_number'],issue_datetime_iso=d['issue_datetime_iso'],
+                    seller=s,buyer=buyer,items=d['items'],total_cents=d['total_cents'],
+                    zoi=row['zoi'],eor=None,mode=d['mode'],payment_method='Kartica')
+            else:doc=core.document_data(row)
+            # Retain existing seller's exemption wording. The policy does not
+            # invent a VAT registration or an exemption article.
+            m=delivery.canonical(doc,self.printer.build_furs_qr_payload,draft=False,
+                exemption_note='DDV ni obračunan.',operator_label=self.config['operator'],offline=offline)
+            pdf=delivery.pdf_bytes(m)
+            # Freeze the issued document (offline or confirmed) so paper and
+            # email are identical even if EOR arrives between deliveries.
+            with self.l.store.tx() as c:
+                c.execute('INSERT INTO wa_b2b_documents(key,model,pdf) VALUES(?,?,?)',(key,core.json_text(m),pdf))
+            return m,pdf
+
+    def claim(self,key,channel):
+        col={'print':'print_state','email':'email_state'}[channel]
+        with self.l.store.tx() as c:
+            return c.execute(f"UPDATE invoices SET {col}='sending' WHERE key=? AND payment='paid' AND {col}='pending' AND EXISTS (SELECT 1 FROM wa_b2b_documents WHERE key=?)",(key,key)).rowcount==1
+
+    def send_email(self,key):
+        row=self.l.store.get(key);recipient=(row['data'].get('buyer') or {}).get('email')
+        if not recipient:return
+        if row['email_state']!='pending':return
+        doc=self.model(key)
+        if not doc:return
+        model,pdf=doc
+        # Generate message before claiming to avoid ambiguous local failures.
+        msg=delivery.message(model,recipient,self.config['smtp']['sender'],pdf)
+        if not self.claim(key,'email'):return
+        outcome='unknown'
+        try:outcome=delivery.smtp_send(self.config['smtp'],msg,commissioned=True)
+        finally:self.l.store.finish_delivery(key,'email',{'sent':'sent','not_sent':'pending'}.get(outcome,'unknown'))
+
+    def print_invoice(self,app,key,*,manual=False):
+        with app._receipt_print_lock:
+            row=self.l.store.get(key);d=row['data']
+            if not manual and not d.get('buyer'):return
+            # No delayed unattended print for a previous customer.
+            if str(getattr(app,'_last_invoice_number',''))!=d['invoice_number']:return
+            if not manual and getattr(app.root,'current',None)!='thanks':return
+            doc=self.model(key)
+            if not doc:
+                if manual:app._set_receipt_print_status('Fiscal confirmation pending')
+                return
+            model,pdf=doc
+            cfg=app._receipt_printer_config()
+            if not cfg or not cfg.enabled:return
+            raw=delivery.paper_bytes(model,lambda q:self.printer._starprnt_si_qr_model2(q,module_size=int(cfg.qr_module_size)),
+                width=int(cfg.paper_width_chars or 42),cut=bool(cfg.cut_paper))
+            state=self.l.store.get(key)['print_state']
+            claimed=self.claim(key,'print') if state=='pending' else False
+            # An explicit manual reprint of a previously printed invoice is
+            # permitted. An ambiguous write requires operator review.
+            if not claimed and not (manual and state=='sent'):return
+            outcome='unknown'
+            try:
+                outcome=delivery.print_send(model,raw,cfg,self.printer._write_bytes_to_printer,commissioned=True)
+                app._set_receipt_print_status('Receipt printed' if outcome=='sent' else 'Receipt print failed')
+            finally:
+                if claimed:self.l.store.finish_delivery(key,'print',{'sent':'sent','not_sent':'pending'}.get(outcome,'unknown'))
+
+    def after_worker(self,app,n,stamp):
+        try:
+            row=self.managed(n,stamp)
+            if not row:return
+            key=row['data']['key']
+            # On the original fiscal worker, queue UI-owned printing only for
+            # the invoice still on the customer's thank-you screen.
+            if row['data'].get('buyer'):
+                def auto(_dt):
+                    if str(getattr(app,'_last_invoice_number',''))==str(n) and getattr(app.root,'current',None)=='thanks':
+                        def work():
+                            try:self.print_invoice(app,key)
+                            except Exception:print('[WA B2B] Paper delivery requires review')
+                        threading.Thread(target=work,daemon=True).start()
+                self.clock.schedule_once(auto,0)
+            self.model(key)
+            self.send_email(key)
+        except Exception:
+            print('[WA B2B] Document delivery requires review')
+
+    def retry_once(self):
+        if self.app is None or not self.target(self.app):return
+        with self.lock:
+            bp,allowed=self.fiscal.read_state()
+            if not bp or int(allowed)!=1:return
+            keys=set(self.l.pending_fiscal())-self.pending_initial
+            if keys:
+                # Reuse the existing fiscal queue. Reconstruct only missing paid
+                # managed entries after a restart; never charge or fulfil again.
+                entries=self.fiscal.read_failed_invoices()
+                present={(str(x['invoice_number']),str(x['issue_datetime_iso'])) for x in entries}
+                for key in keys:
+                    row=self.l.store.get(key);d=row['data']
+                    pair=(d['invoice_number'],d['issue_datetime_iso'])
+                    if pair not in present:
+                        items=[dict(id=x['id'],label=x['label'],panel_position=x['panel_position'],
+                                    price=x['price_cents']/100,tax_pct=x['tax_pct']) for x in d['items']]
+                        amount,taxes=self.fiscal.get_amount_and_tax_entries(amount=None,tax_entries=None,items=items)
+                        self.fiscal.append_failed_invoice(d['invoice_number'],d['issue_datetime_iso'],amount,taxes)
+                # Select managed entries only; preserve legacy queue rows exactly.
+                entries=self.fiscal.read_failed_invoices()
+                selected=[];rest=[]
+                for x in entries:
+                    try:r=self.managed(x['invoice_number'],x['issue_datetime_iso'])
+                    except Exception:r=None
+                    (selected if r and r['data']['key'] in keys else rest).append(x)
+                if selected:
+                    g=dict(self.old_resend.__globals__)
+                    g['read_failed_invoices']=lambda:selected
+                    g['write_failed_invoices']=lambda kept:self.fiscal.write_failed_invoices(rest+kept)
+                    retry=FunctionType(self.old_resend.__code__,g,self.old_resend.__name__,self.old_resend.__defaults__,self.old_resend.__closure__)
+                    with self.fiscal.requests.Session() as session:retry(session)
+        # Email recovery is safe away from the original screen. Do not print
+        # receipts automatically during background retry or application startup.
+        with self.l.store.tx() as c:
+            rows=[r['key'] for r in c.execute("SELECT key FROM invoices WHERE payment='paid' AND email_state='pending'")]
+        for key in rows:
+            try:self.send_email(key)
+            except Exception:print('[WA B2B] Email delivery requires review')
+
+    def start_worker(self,app):
+        self.app=app
+        if self.thread is not None:return
+        def loop():
+            while not self.stop.wait(INTERVAL):
+                try:self.retry_once()
+                except Exception:print('[WA B2B] Fiscal retry requires review')
+        self.thread=threading.Thread(target=loop,daemon=True,name='wa-invoice-retry')
+        self.thread.start()
+
+def install_live(ns):
+    # Invoked by the inserted block immediately before the existing app entry.
+    cls=ns['_RP_CLASS'];base=ns['base'];fiscal=ns['_fiscal_si']
+    import receipt_printer as printer
+    if str(getattr(base,'PANEL_TYPE','')).upper()!='F':
+        raise RuntimeError('Tropicarium F only')
+    if ns.get('_SI_PROCESS_TRANSACTION') is not fiscal.process_transaction:
+        raise RuntimeError('Unexpected SI fiscal function binding')
+    if tuple(str(getattr(fiscal,k)) for k in ('TAX_NUMBER','BUSINESS_PREMISE_ID','ELECTRONIC_DEVICE_ID'))!=EXPECTED:
+        raise RuntimeError('Fiscal identity mismatch')
+    cfg=SimpleNamespace(tax_number=ns['RECEIPT_PRINTER_TAX_NUMBER'],
+        business_premise_id=ns['RECEIPT_PRINTER_BUSINESS_PREMISE_ID'],
+        electronic_device_id=ns['RECEIPT_PRINTER_ELECTRONIC_DEVICE_ID'],
+        operator_name=ns['RECEIPT_PRINTER_OPERATOR_NAME'],address_line=ns['RECEIPT_PRINTER_ADDRESS_LINE'],
+        premise_name=ns['RECEIPT_PRINTER_PREMISE_NAME'],premise_address=ns['RECEIPT_PRINTER_PREMISE_ADDRESS'],
+        vat_registered=ns['RECEIPT_PRINTER_VAT_REGISTERED'])
+    seller=seller_from_cfg(cfg)
+    policy={'operator':str(cfg.operator_name),'smtp':delivery.smtp_config(Path(ns['__file__']))}
+    l=LiveLifecycle(core.Store(),seller,commissioned=True,ordinary_mode='confirmation')
+    rt=Live(l,fiscal,printer,base,ns['Clock'],policy)
+    original_payment=cls._start_payment_for_items
+    original_worker=cls._worker_send
+    original_print=cls._worker_print_last_receipt
+    original_start=cls.on_start
+    original_stop=cls.on_stop
+    instrumented=candidate.instrument_payment(original_payment)
+    def worker(app,n,stamp,*args,**kwargs):
+        try:return original_worker(app,n,stamp,*args,**kwargs)
+        finally:rt.after_worker(app,n,stamp)
+    def manual(app,n):
+        try:row=rt.l.row(n)
+        except KeyError:return original_print(app,n)
+        try:return rt.print_invoice(app,row['data']['key'],manual=True)
+        except Exception:
+            print('[WA B2B] Manual print requires review')
+            app._set_receipt_print_status('Receipt print failed')
+    def start(app,*a,**kw):
+        result=original_start(app,*a,**kw)
+        rt.start_worker(app)
+        return result
+    def stop(app,*a,**kw):
+        rt.stop.set()
+        return original_stop(app,*a,**kw)
+    # Prepare and validate everything before replacing any runtime methods.
+    cls._start_payment_for_items=instrumented
+    cls._wa_before_pos=lambda app,*a:rt.before(app,*a)
+    cls._wa_payment_blocked=lambda app,*a:rt.blocked(app,*a)
+    cls._wa_payment_result=lambda app,*a:rt.result(app,*a)
+    cls._wa_payment_exception=lambda app,*a:rt.exception(app,*a)
+    cls._worker_send=worker
+    cls._worker_print_last_receipt=manual
+    cls.on_start=start;cls.on_stop=stop
+    fiscal.send_one_invoice=rt.sender
+    fiscal.resend_failed_invoices=rt.resend
+    fiscal.append_invoice_log=rt.append_log
+    base.process_transaction=rt.process
+    bridge.install(cls,lifecycle=l)
+    ns['_WA_B2B_LIVE_RUNTIME']=rt
+    print('[WA B2B] Live customer checkout hooks installed (ordinary confirmation, business invoice)')
+
+def atomic(path,data,mode):
+    with NamedTemporaryFile(dir=path.parent,delete=False) as f:
+        temp=Path(f.name)
+        try:
+            os.fchmod(f.fileno(),mode)
+            f.write(data);f.flush();os.fsync(f.fileno())
+            os.replace(temp,path)
+        finally:
+            if temp.exists():temp.unlink()
+
+def patched(source):
+    if BEGIN in source or END in source:raise RuntimeError('Patch already present')
+    tree=ast.parse(source)
+    main=[n for n in tree.body if isinstance(n,ast.If) and ast.unparse(n.test)=="__name__ == '__main__'"]
+    if len(main)!=1:raise RuntimeError('Unexpected main guard')
+    lines=source.splitlines(keepends=True)
+    nl='\r\n' if '\r\n' in source else '\n'
+    block=nl.join([BEGIN,'from install_wa_b2b_tropicarium import install_live as _wa_b2b_install_live','_wa_b2b_install_live(globals())',END,'',''])
+    lines.insert(main[0].lineno-1,block)
+    out=''.join(lines)
+    compile(out,'<patched kiosk>','exec')
+    return out
+
+def check(root):
+    root=Path(root)
+    candidate.check(root)
+    delivery.preflight(root)
+    source=(root/'Panel_backend_merged.py').read_bytes().decode('utf-8')
+    patched(source)
+    # Verify exact original fiscal queue helper names and expected bindings.
+    f=ast.parse((root/'Fiscalisation.py').read_text(encoding='utf-8'))
+    names={n.name for n in ast.walk(f) if isinstance(n,ast.FunctionDef)}
+    required={'read_failed_invoices','write_failed_invoices','append_failed_invoice','append_invoice_log','get_amount_and_tax_entries','send_one_invoice','resend_failed_invoices'}
+    if required-names:raise RuntimeError('Missing fiscal helpers: '+str(required-names))
+    m=ast.parse(source)
+    assignments={ast.unparse(t):ast.unparse(n.value) for n in m.body if isinstance(n,ast.Assign) for t in n.targets}
+    if assignments.get('_SI_PROCESS_TRANSACTION')!='_fiscal_si.process_transaction':raise RuntimeError('Unexpected SI binding')
+    print('PASS: reversible live patch compiles; original fiscal queue helpers available')
+    print('No application import or production source modification.')
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    g=p.add_mutually_exclusive_group(required=True)
+    g.add_argument('--check',action='store_true');g.add_argument('--apply',action='store_true');g.add_argument('--remove',action='store_true')
+    p.add_argument('--root',type=Path,default=Path.cwd())
+    a=p.parse_args();root=a.root.resolve();target=root/'Panel_backend_merged.py';bak=root/BACKUP
+    if a.check:check(root);return
+    if a.apply:
+        check(root)
+        old=target.read_bytes()
+        new=patched(old.decode('utf-8')).encode('utf-8')
+        if bak.exists():raise RuntimeError('Backup already exists; preserve/review it first')
+        # The production source may contain SMTP credentials; restrict backup.
+        fd=os.open(bak,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,'wb') as f:f.write(old);f.flush();os.fsync(f.fileno())
+        atomic(target,new,stat.S_IMODE(target.stat().st_mode))
+        print('Installed customer checkout hook. Backup:',bak.name)
+        print('Restart the kiosk separately to activate.')
+    else:
+        if not bak.is_file():raise RuntimeError('Backup missing')
+        old=bak.read_bytes()
+        expected=patched(old.decode('utf-8')).encode('utf-8')
+        if target.read_bytes()!=expected:
+            raise RuntimeError('Production source changed since install; refusing to overwrite')
+        atomic(target,old,stat.S_IMODE(target.stat().st_mode))
+        print('Original source restored byte-for-byte; invoice database retained.')
+        print('Restart separately. Reconcile any paid managed invoices before returning to ordinary service.')
+
+if __name__=='__main__':main()
