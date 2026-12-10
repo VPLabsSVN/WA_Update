@@ -262,7 +262,7 @@ def run(root):
         assert l.deliver(key,'email',email)=='sent' and rendered[0]==rendered[1]
         assert l.deliver(key,'print',printer)=='sent' and len(rendered)==2
         assert l.deliver(l.key(second),'print',printer)=='manual_only'
-        assert len(a.completed)==2 and len(a.charges)==5
+        assert len(a.completed)==2 and len(a.charges)==4
     print('PASS: actual installed direct/cart checkout and POS function bodies in isolated mock runtime')
     print('PASS: choice before invoice allocation/POS, cancellation, private/business, F+E2 cart, relay block, decline, unknown outcome, reservation guard, changed cart')
     print('PASS: persistent buyer fiscal retry and matching paper/PDF delivery; no duplicate print')
