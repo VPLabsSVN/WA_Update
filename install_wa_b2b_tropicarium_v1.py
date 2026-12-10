@@ -490,9 +490,9 @@ def check_live(root):
         g=dict(build_invoice_payload=build,build_jws_token=sign,post_token=post,decode_jws=decode,INVOICE_PATH='/mock',
             requests=SimpleNamespace(Session=Session),List=list,Dict=dict,Any=object,Tuple=tuple,
             read_failed_invoices=lambda:list(queue),write_failed_invoices=write_queue,append_invoice_log=old_append)
-        sender=candidate.compiled_function(unique_function(tree,'send_one_invoice'),g)
+        sender=candidate.compiled_function(candidate.unique_function(tree,'send_one_invoice'),g)
         g['send_one_invoice']=sender
-        resend=candidate.compiled_function(unique_function(tree,'resend_failed_invoices'),g)
+        resend=candidate.compiled_function(candidate.unique_function(tree,'resend_failed_invoices'),g)
         fiscal=SimpleNamespace(send_one_invoice=sender,resend_failed_invoices=resend,append_invoice_log=old_append,
             append_failed_invoice=enqueue,read_failed_invoices=lambda:list(queue),write_failed_invoices=write_queue,
             build_invoice_payload=build,read_state=lambda:(True,1),INVOICE_LOG_TXT=str(log),
