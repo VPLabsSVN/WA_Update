@@ -235,6 +235,8 @@ class Live:
             # invent a VAT registration or an exemption article.
             m=delivery.canonical(doc,self.printer.build_furs_qr_payload,draft=False,
                 exemption_note='DDV ni obračunan.',operator_label=self.config['operator'],offline=offline)
+            # Normalize tuples to JSON lists so the first and recovered models match.
+            m=json.loads(core.json_text(m))
             pdf=delivery.pdf_bytes(m)
             # Freeze the issued document (offline or confirmed) so paper and
             # email are identical even if EOR arrives between deliveries.
