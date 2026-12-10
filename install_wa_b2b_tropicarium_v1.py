@@ -35,7 +35,7 @@ INTERVAL=30
 
 def seller_from_cfg(cfg):
     seller=dict(tax_number=str(cfg.tax_number),business_premise_id=str(cfg.business_premise_id),
-        electronic_device_id=str(cfg.electronic_device_id),name=str(cfg.operator_name),
+        electronic_device_id=str(cfg.electronic_device_id),name=' / '.join(dict.fromkeys((str(cfg.business_name),str(cfg.operator_name)))), 
         address=str(cfg.address_line),premise_name=str(cfg.premise_name),
         premise_address=str(cfg.premise_address),vat_registered=cfg.vat_registered)
     if tuple(seller[x] for x in ('tax_number','business_premise_id','electronic_device_id'))!=EXPECTED or seller['vat_registered'] is not False:
@@ -75,6 +75,7 @@ class Live:
         self.config=config
         self.lock=threading.RLock()
         self.pending_initial=set()
+        self.pending_lock=threading.Lock()
         self.stop=threading.Event()
         self.thread=None
         self.app=None
@@ -110,7 +111,7 @@ class Live:
 
     def result(self,app,n,stamp,total,result):
         try:
-            with self.lock:
+            with self.pending_lock:
                 row=self.managed(n,stamp)
                 if row:
                     outcome=self.l.result(n,stamp,total,result)
@@ -123,7 +124,7 @@ class Live:
 
     def exception(self,app,n,stamp):
         try:
-            with self.lock:
+            with self.pending_lock:
                 row=self.managed(n,stamp)
                 if row and row['payment']=='prepared':self.l.blocked(n,stamp)
                 elif row and row['payment']=='started':
@@ -206,7 +207,8 @@ class Live:
                 return self.old_process(invoice_number=invoice_number,issue_datetime_iso=issue_datetime_iso,
                     amount=amount,tax_entries=tax_entries,items=items,allowed_override=allowed_override)
             finally:
-                if row:self.pending_initial.discard(row['data']['key'])
+                if row:
+                    with self.pending_lock:self.pending_initial.discard(row['data']['key'])
 
     def model(self,key):
         with self.lock:
@@ -275,6 +277,7 @@ class Live:
             if not cfg or not cfg.enabled:return
             raw=delivery.paper_bytes(model,lambda q:self.printer._starprnt_si_qr_model2(q,module_size=int(cfg.qr_module_size)),
                 width=int(cfg.paper_width_chars or 42),cut=bool(cfg.cut_paper))
+            if not manual and (str(getattr(app,'_last_invoice_number',''))!=d['invoice_number'] or getattr(app.root,'current',None)!='thanks'):return
             state=self.l.store.get(key)['print_state']
             claimed=self.claim(key,'print') if state=='pending' else False
             # An explicit manual reprint of a previously printed invoice is
@@ -312,7 +315,7 @@ class Live:
         with self.lock:
             bp,allowed=self.fiscal.read_state()
             if not bp or int(allowed)!=1:return
-            keys=set(self.l.pending_fiscal())-self.pending_initial
+            with self.pending_lock:keys=set(self.l.pending_fiscal())-self.pending_initial
             if keys:
                 # Reuse the existing fiscal queue. Reconstruct only missing paid
                 # managed entries after a restart; never charge or fulfil again.
@@ -370,6 +373,7 @@ def install_live(ns):
     cfg=SimpleNamespace(tax_number=ns['RECEIPT_PRINTER_TAX_NUMBER'],
         business_premise_id=ns['RECEIPT_PRINTER_BUSINESS_PREMISE_ID'],
         electronic_device_id=ns['RECEIPT_PRINTER_ELECTRONIC_DEVICE_ID'],
+        business_name=ns['RECEIPT_PRINTER_BUSINESS_NAME'],
         operator_name=ns['RECEIPT_PRINTER_OPERATOR_NAME'],address_line=ns['RECEIPT_PRINTER_ADDRESS_LINE'],
         premise_name=ns['RECEIPT_PRINTER_PREMISE_NAME'],premise_address=ns['RECEIPT_PRINTER_PREMISE_ADDRESS'],
         vat_registered=ns['RECEIPT_PRINTER_VAT_REGISTERED'])
@@ -470,14 +474,36 @@ def require_stopped():
     if p.stdout.strip() not in ('inactive','failed'):
         raise RuntimeError('Stop tropicarium-kiosk.service before changing production source')
 
-def check_rollback_db():
+def check_rollback_db(root):
     # The unmodified sender cannot recover the buyer from this new database.
     # Never restore it while a managed paid/uncertain invoice is unresolved.
     if not core.DEFAULT_DB.exists():return
     import sqlite3
     with sqlite3.connect('file:'+str(core.DEFAULT_DB)+'?mode=ro',uri=True) as c:
         rows=c.execute("SELECT key,payment FROM invoices WHERE payment IN ('started','unknown') OR (payment='paid' AND eor IS NULL)").fetchall()
+        paid=c.execute("SELECT snapshot FROM invoices WHERE payment='paid'").fetchall()
     if rows:raise RuntimeError('Rollback blocked: unresolved managed payment/fiscal records: '+str(len(rows)))
+    # Even confirmed managed records must not remain in the old retry queue.
+    # Resolve only known literal/local path expressions; never import fiscal code.
+    business=[json.loads(r[0]) for r in paid if json.loads(r[0]).get('buyer')]
+    if business:
+        f=ast.parse((root/'Fiscalisation.py').read_text(encoding='utf-8'))
+        values=[n.value for n in f.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='FAILED_INVOICES_TXT' for t in n.targets)]
+        try:
+            if len(values)!=1:raise ValueError()
+            queue=Path(ast.literal_eval(values[0]))
+            if not queue.is_absolute():queue=root/queue
+        except Exception:
+            raise RuntimeError('Rollback after paid B2B requires checking the original failed-invoice queue path')
+        if queue.exists():
+            identities={(d['invoice_number'],d['issue_datetime_iso']) for d in business}
+            for line in queue.read_text(encoding='utf-8').splitlines():
+                if not line.strip():continue
+                try:x=json.loads(line)
+                except ValueError:raise RuntimeError('Review the original fiscal retry queue before rollback')
+                if not isinstance(x,dict):raise RuntimeError('Review the original fiscal retry queue before rollback')
+                if (str(x.get('invoice_number')),str(x.get('issue_datetime_iso'))) in identities:
+                    raise RuntimeError('Rollback blocked: managed business invoice remains in legacy retry queue')
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -502,7 +528,7 @@ def main():
         print('Restart the kiosk separately to activate.')
     else:
         require_stopped()
-        check_rollback_db()
+        check_rollback_db(root)
         if not bak.is_file():raise RuntimeError('Backup missing')
         old=bak.read_bytes()
         expected=patched(old.decode('utf-8')).encode('utf-8')
