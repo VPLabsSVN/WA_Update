@@ -13,6 +13,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -53,6 +54,13 @@ class LiveLifecycle(life.Lifecycle):
         self.runtime=None
     def enabled(self,app):
         return self.runtime is not None and self.runtime.target(app)
+    def prepare(self,app,items,n,stamp,buyer):
+        if buyer:
+            # Reject an unprintable company identity before taking payment.
+            for value in (buyer.get('name'),buyer.get('address'),self.seller['name'],self.seller['address'],self.seller['premise_name'],self.seller['premise_address'],*(x.get('label','') for x in items)):
+                str(value or '').encode('cp852','strict')
+            if not self.business_ready(app):raise RuntimeError('Business delivery unavailable')
+        return super().prepare(app,items,n,stamp,buyer)
     def business_ready(self,app):
         # Original private checkout remains available if B2B cannot be offered.
         if self.runtime.hold:return False
@@ -406,6 +414,14 @@ def install_live(ns):
     fiscal.append_invoice_log=rt.append_log
     base.process_transaction=rt.process
     bridge.install(cls,lifecycle=l)
+    bridged_cart=cls.start_cart_checkout
+    def guarded_cart(app,*a,**kw):
+        if rt.target(app) and rt.hold:
+            bridge.notify(app,1)
+            print('[WA B2B] Checkout held for unresolved payment reconciliation')
+            return
+        return bridged_cart(app,*a,**kw)
+    cls.start_cart_checkout=guarded_cart
     ns['_WA_B2B_LIVE_RUNTIME']=rt
     print('[WA B2B] Live customer checkout hooks installed (ordinary confirmation, business invoice)')
 
@@ -449,6 +465,20 @@ def check(root):
     print('PASS: reversible live patch compiles; original fiscal queue helpers available')
     print('No application import or production source modification.')
 
+def require_stopped():
+    p=subprocess.run(['systemctl','--user','show','tropicarium-kiosk.service','--property=ActiveState','--value'],capture_output=True,text=True,check=True)
+    if p.stdout.strip() not in ('inactive','failed'):
+        raise RuntimeError('Stop tropicarium-kiosk.service before changing production source')
+
+def check_rollback_db():
+    # The unmodified sender cannot recover the buyer from this new database.
+    # Never restore it while a managed paid/uncertain invoice is unresolved.
+    if not core.DEFAULT_DB.exists():return
+    import sqlite3
+    with sqlite3.connect('file:'+str(core.DEFAULT_DB)+'?mode=ro',uri=True) as c:
+        rows=c.execute("SELECT key,payment FROM invoices WHERE payment IN ('started','unknown') OR (payment='paid' AND eor IS NULL)").fetchall()
+    if rows:raise RuntimeError('Rollback blocked: unresolved managed payment/fiscal records: '+str(len(rows)))
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     g=p.add_mutually_exclusive_group(required=True)
@@ -457,17 +487,22 @@ def main():
     a=p.parse_args();root=a.root.resolve();target=root/'Panel_backend_merged.py';bak=root/BACKUP
     if a.check:check(root);return
     if a.apply:
+        require_stopped()
         check(root)
         old=target.read_bytes()
         new=patched(old.decode('utf-8')).encode('utf-8')
-        if bak.exists():raise RuntimeError('Backup already exists; preserve/review it first')
-        # The production source may contain SMTP credentials; restrict backup.
-        fd=os.open(bak,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-        with os.fdopen(fd,'wb') as f:f.write(old);f.flush();os.fsync(f.fileno())
+        if bak.exists():
+            if bak.is_symlink() or bak.read_bytes()!=old:raise RuntimeError('Existing backup differs; preserve/review it first')
+        else:
+            # The production source may contain SMTP credentials; restrict backup.
+            fd=os.open(bak,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            with os.fdopen(fd,'wb') as f:f.write(old);f.flush();os.fsync(f.fileno())
         atomic(target,new,stat.S_IMODE(target.stat().st_mode))
         print('Installed customer checkout hook. Backup:',bak.name)
         print('Restart the kiosk separately to activate.')
     else:
+        require_stopped()
+        check_rollback_db()
         if not bak.is_file():raise RuntimeError('Backup missing')
         old=bak.read_bytes()
         expected=patched(old.decode('utf-8')).encode('utf-8')
