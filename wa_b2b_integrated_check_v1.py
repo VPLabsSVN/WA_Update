@@ -198,7 +198,7 @@ def run(root):
         db=Path(temp)/'test.sqlite3'
         l=FakeLifecycle(core.Store(db),seller,commissioned=True)
         bridge.install(App,lifecycle=l,dialog=dialog,notice=lambda app,kind:notices.append(kind))
-        a=App()
+        a=App(l)
         a.checkout_from_detail()
         assert len(dialogs)==1 and not a.charges and counter[0]==1000
         a.checkout_from_detail();assert len(dialogs)==1
