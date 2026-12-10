@@ -452,6 +452,93 @@ def patched(source):
     compile(out,'<patched kiosk>','exec')
     return out
 
+def check_live(root):
+    # Exercise new runtime hooks using exact installed sender and retry bodies.
+    # No real network, device, fiscal state, credentials or application import.
+    stamp='2026-12-10T12:00:00'
+    seller=dict(tax_number='12345678',business_premise_id='TEST',electronic_device_id='0001',
+        name='Test seller',address='Test 1',premise_name='Test kiosk',premise_address='Test 2',vat_registered=False)
+    buyer=dict(tax_number='87654321',name='Test business',address='Test 3',email='test@example.invalid')
+    items=[dict(id=1,panel_position=0,label='Šopek',price=27,tax_pct=0)]
+    zoi='a'*32;eor='00000000-0000-4000-8000-000000000001'
+    signed=[];online=[False];queue=[];legacy=[]
+    class Session:
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+    def build(n,t,a,taxes):
+        return {'InvoiceRequest':{'Invoice':{'TaxNumber':12345678,'InvoiceIdentifier':{
+            'BusinessPremiseID':'TEST','ElectronicDeviceID':'0001','InvoiceNumber':str(n)},
+            'IssueDateTime':t,'InvoiceAmount':a,'PaymentAmount':a,'TaxesPerSeller':[{'ExemptVATTaxableAmount':a}],
+            'ProtectedID':zoi}}}
+    def sign(payload):
+        signed.append(copy.deepcopy(payload));return 'MOCK'
+    def post(session,path,token):
+        if not online[0]:raise ConnectionError('synthetic outage')
+        return SimpleNamespace(status_code=200,text='synthetic',json=lambda:{'token':'mock'})
+    def decode(token):
+        return {},{'InvoiceResponse':{'Header':{},'UniqueInvoiceID':eor}}
+    tree=ast.parse((root/'Fiscalisation.py').read_text(encoding='utf-8'))
+    with TemporaryDirectory() as temp:
+        log=Path(temp)/'log.jsonl'
+        def old_append(n,t,a,taxes):
+            with log.open('a',encoding='utf-8') as f:f.write(core.json_text(dict(invoice_number=n,issue_datetime_iso=t,amount=a,tax_entries=taxes))+'\n')
+        def enqueue(n,t,a,taxes):
+            queue.append(dict(invoice_number=n,issue_datetime_iso=t,amount=a,tax_entries=taxes))
+        def write_queue(rows):queue[:]=rows
+        g=dict(build_invoice_payload=build,build_jws_token=sign,post_token=post,decode_jws=decode,INVOICE_PATH='/mock',
+            requests=SimpleNamespace(Session=Session),List=list,Dict=dict,Any=object,Tuple=tuple,
+            read_failed_invoices=lambda:list(queue),write_failed_invoices=write_queue,append_invoice_log=old_append)
+        sender=candidate.compiled_function(unique_function(tree,'send_one_invoice'),g)
+        g['send_one_invoice']=sender
+        resend=candidate.compiled_function(unique_function(tree,'resend_failed_invoices'),g)
+        fiscal=SimpleNamespace(send_one_invoice=sender,resend_failed_invoices=resend,append_invoice_log=old_append,
+            append_failed_invoice=enqueue,read_failed_invoices=lambda:list(queue),write_failed_invoices=write_queue,
+            build_invoice_payload=build,read_state=lambda:(True,1),INVOICE_LOG_TXT=str(log),
+            requests=SimpleNamespace(Session=Session),
+            get_amount_and_tax_entries=lambda **kw:(sum(x['price'] for x in kw['items']),[]))
+        def old_process(invoice_number,issue_datetime_iso,amount=None,*,tax_entries=None,items=None,allowed_override=None):
+            if str(invoice_number)=='999':legacy.append(invoice_number);return {'legacy':True}
+            amount=sum(x['price'] for x in items)
+            ok,info=fiscal.send_one_invoice(None,invoice_number,issue_datetime_iso,amount,[])
+            if ok:fiscal.append_invoice_log(invoice_number,issue_datetime_iso,amount,[])
+            else:fiscal.append_failed_invoice(invoice_number,issue_datetime_iso,amount,[])
+            return {'inv_ok':ok,'inv':info}
+        base=SimpleNamespace(PANEL_TYPE='F',process_transaction=old_process)
+        printer=SimpleNamespace(build_furs_qr_payload=lambda *a:'1'*60)
+        l=LiveLifecycle(core.Store(Path(temp)/'db.sqlite3'),seller,commissioned=True)
+        rt=Live(l,fiscal,printer,base,None,{'operator':'Test','smtp':{}})
+        fiscal.send_one_invoice=rt.sender;fiscal.resend_failed_invoices=rt.resend;fiscal.append_invoice_log=rt.append_log
+        g['send_one_invoice']=rt.sender;g['append_invoice_log']=rt.append_log
+        base.process_transaction=rt.process
+        app=SimpleNamespace(machine_country_code='SI',_backend_country_confirmed=True,_backend_confirmed_country='SI')
+        rt.app=app
+        key=life.Lifecycle.prepare(l,None,items,'101',stamp,buyer)
+        rt.before(app,'101',stamp);rt.result(app,'101',stamp,27,{'outcome':'committed'})
+        assert rt.process('999',stamp,items=items)=={'legacy':True}
+        assert not rt.process('101',stamp,items=items)['inv_ok'] and len(queue)==1
+        assert l.row('101')['zoi']==zoi and not l.row('101')['eor']
+        m,pdf=rt.model(key);assert m['offline'] and not m['draft'] and pdf.startswith(b'%PDF-')
+        assert 'test@example.invalid' not in core.json_text(signed)
+        assert signed[-1]['InvoiceRequest']['Invoice']['CustomerVATNumber']==buyer['tax_number']
+        # Another legacy row must survive independent managed retry.
+        enqueue('999',stamp,12,[])
+        online[0]=True
+        rt.send_email=lambda k:None
+        rt.retry_once()
+        assert l.row('101')['eor']==eor and len(queue)==1 and queue[0]['invoice_number']=='999'
+        assert rt.model(key)==(m,pdf) and len(log.read_text().splitlines())==1
+        assert rt.sender(None,'101',stamp,27,[])[0] and len(signed)==2
+        rt.append_log('101',stamp,27,[])
+        assert len(log.read_text().splitlines())==1
+        b=life.Lifecycle.prepare(l,None,items,'102',stamp,None)
+        rt.before(app,'102',stamp);rt.result(app,'102',stamp,27,{'outcome':'committed'})
+        assert rt.process('102',stamp,items=items)['inv_ok']
+        assert 'CustomerVATNumber' not in signed[-1]['InvoiceRequest']['Invoice']
+        assert not rt.model(b)[0]['buyer']
+        assert rt.claim(key,'print') and not rt.claim(key,'print')
+        l.store.finish_delivery(key,'print','sent')
+    print('PASS: new live adapter with actual FURS sender/retry functions, offline ZOI, frozen PDF, preserved legacy queue, no duplicate invoice log and isolated private sale')
+
 def check(root):
     root=Path(root)
     candidate.check(root)
@@ -465,7 +552,8 @@ def check(root):
     if required-names:raise RuntimeError('Missing fiscal helpers: '+str(required-names))
     m=ast.parse(source)
     assignments={ast.unparse(t):ast.unparse(n.value) for n in m.body if isinstance(n,ast.Assign) for t in n.targets}
-    if assignments.get('_SI_PROCESS_TRANSACTION')!='_fiscal_si.process_transaction':raise RuntimeError('Unexpected SI binding')
+    if assignments.get('_SI_PROCESS_TRANSACTION') not in ('_fiscal_si.process_transaction','base.process_transaction'):raise RuntimeError('Unexpected SI binding')
+    check_live(root)
     print('PASS: reversible live patch compiles; original fiscal queue helpers available')
     print('No application import or production source modification.')
 
